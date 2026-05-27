@@ -1,0 +1,3 @@
+# Lambda runtime dependencies.
+# We intentionally keep this tiny — stdlib does most of the work.
+boto3>=1.34.0

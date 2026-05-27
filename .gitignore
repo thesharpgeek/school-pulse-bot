@@ -1,0 +1,18 @@
+# Local secrets — NEVER commit. Keep AWS Secrets Manager as source of truth.
+secrets.local.json
+local-env.json
+
+# SAM build artifacts
+.aws-sam/
+samconfig.local.toml
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# OS noise
+.DS_Store
+Thumbs.db

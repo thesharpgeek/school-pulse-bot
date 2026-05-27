@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  school-pulse — WhatsApp reports from Moodle for a virtual-school student.
+
+  Scheduled Lambda functions:
+    * DailyReportFunction      → 7 AM daily, sends the daily Moodle digest
+    * WeeklyReportFunction     → 7 PM Sunday, sends the weekly grade summary
+    * SnapshotHistoryFunction  → 8 PM daily, persists per-course / per-assignment
+                                 grade snapshots to DynamoDB for historical analysis
+    * TutoringRecsFunction     → 4 PM daily, scans recent low-graded items and
+                                 sends one curated Khan Academy / YouTube link set
+                                 per day until that topic's grade improves
+
+  Plus an inbound WebhookFunction that Twilio calls whenever you text a keyword.
+
+  All Lambdas share one Secrets Manager secret for Moodle/Twilio/YouTube creds.
+  History + tutoring state live in two on-demand DynamoDB tables (free-tier
+  comfortable). Total cost is dominated by the secret itself, ~$0.50/month.
+
+Parameters:
+  ReportTimezone:
+    Type: String
+    Default: America/Los_Angeles
+    Description: IANA timezone name used for cron schedules and date formatting.
+  StudentFirstName:
+    Type: String
+    Default: "your student"
+    Description: First name to use in WhatsApp messages.
+  DailyCron:
+    Type: String
+    # 7 AM every day. cron(min hour day month day-of-week year)
+    Default: cron(0 7 * * ? *)
+  WeeklyCron:
+    Type: String
+    # 7 PM every Sunday.
+    Default: cron(0 19 ? * SUN *)
+  SnapshotCron:
+    Type: String
+    # 11 PM every day.
+    Default: cron(0 20 * * ? *)
+  TutoringCron:
+    Type: String
+    # 4 PM every day. Quiet pre-homework window so a single recommendation
+    # arrives before the student sits down to work.
+    Default: cron(0 16 * * ? *)
+  TutoringWeakThreshold:
+    Type: Number
+    Default: 75
+    Description: Grade percent below which an item is flagged for a tutoring rec.
+  TutoringMinCooldownDays:
+    Type: Number
+    Default: 14
+    Description: Minimum days between repeat recommendations for the same topic.
+  TutoringImprovementPoints:
+    Type: Number
+    Default: 5
+    Description: Grade-percent jump that marks a topic as resolved (no more recs).
+
+  TranslationModelId:
+    Type: String
+    # Claude 3 Haiku via Bedrock — cheapest production-grade model,
+    # ~$0.00025 / 1k input tokens. A typical assignment-name batch
+    # (~30 names, English ≤ 30 tokens each) costs well under $0.001.
+    Default: anthropic.claude-3-haiku-20240307-v1:0
+    Description: Bedrock model ID for Spanish→English translation.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    MemorySize: 256
+    Timeout: 60
+    Architectures: [arm64]      # cheaper than x86_64
+    CodeUri: src/
+    Environment:
+      Variables:
+        SCHOOL_PULSE_SECRET_ID: !Ref SchoolPulseSecret
+        REPORT_TIMEZONE: !Ref ReportTimezone
+        STUDENT_FIRST_NAME: !Ref StudentFirstName
+        HISTORY_TABLE_NAME: !Ref HistoryTable
+        TUTORING_TABLE_NAME: !Ref TutoringStateTable
+        TRANSLATIONS_TABLE_NAME: !Ref TranslationsTable
+        TRANSLATION_MODEL_ID: !Ref TranslationModelId
+        TUTORING_WEAK_THRESHOLD: !Ref TutoringWeakThreshold
+        TUTORING_MIN_COOLDOWN_DAYS: !Ref TutoringMinCooldownDays
+        TUTORING_IMPROVEMENT_POINTS: !Ref TutoringImprovementPoints
+
+Resources:
+
+  # All sensitive values live in ONE secret as a JSON blob.
+  #
+  # ⚠️ DO NOT MODIFY THE `SecretString` BELOW.
+  #
+  # AWS::SecretsManager::Secret rewrites the deployed secret value on
+  # every change to this exact string. Adding a single key here will
+  # silently overwrite your real credentials with these placeholders
+  # on the next `sam deploy`.
+  #
+  # The right way to manage real values is `aws secretsmanager
+  # put-secret-value` (see README). The webhook + Lambdas read whatever
+  # JSON the secret currently holds — extra keys beyond what's listed
+  # here are fine; missing keys just disable the corresponding feature.
+  SchoolPulseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: school-pulse/credentials
+      Description: Moodle + Twilio + YouTube credentials for school-pulse Lambdas.
+      SecretString: |
+        {
+          "moodle_base_url": "https://YOUR-SCHOOL.example.com",
+          "moodle_username": "REPLACE_ME",
+          "moodle_password": "REPLACE_ME",
+          "twilio_account_sid": "AC_REPLACE_ME",
+          "twilio_auth_token": "REPLACE_ME",
+          "twilio_from_number": "whatsapp:+14155238886",
+          "whatsapp_recipient": "whatsapp:+15551234567",
+          "youtube_api_key": "REPLACE_ME"
+        }
+
+  # Per-day, per-course AND per-assignment grade snapshots. Lets us
+  # compute trends ("grade up or down over the last 30 days?") and
+  # detect "did the grade we recommended help on improve?" for the
+  # tutoring loop. Pay-per-request keeps cost ≈ $0 at this volume.
+  HistoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: school-pulse-history
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk        # e.g. "course#1234" or "assign#5678"
+          AttributeType: S
+        - AttributeName: sk        # ISO date "2026-05-12"
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  # Records one row per (assignment topic) we've recommended Khan/YT
+  # links for. Used to enforce the cooldown and to detect "grade
+  # improved → mark resolved" so we never spam the parent twice on a
+  # topic that's already been mastered.
+  TutoringStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: school-pulse-tutoring-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk        # e.g. "assign#5678"
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+
+  # Caches Spanish-language Moodle assignment names → English. We
+  # translate once via Bedrock and reuse the result forever. Keeps
+  # Bedrock spend in the noise (a typical run is one batched call
+  # for any names not already cached) and makes the catchup +
+  # tutoring reports render readably for the Spanish-class items.
+  TranslationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: school-pulse-translations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk        # SHA1 of the source string
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+
+  DailyReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: school-pulse-daily
+      Handler: daily_report.handler
+      Description: Daily 7 AM Moodle digest to WhatsApp via Twilio.
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SchoolPulseSecret
+      Events:
+        DailySchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: school-pulse-daily-schedule
+            Description: 7 AM every day in ReportTimezone.
+            ScheduleExpression: !Ref DailyCron
+            ScheduleExpressionTimezone: !Ref ReportTimezone
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
+  WeeklyReportFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: school-pulse-weekly
+      Handler: weekly_report.handler
+      Description: Weekly Sunday-evening grade report to WhatsApp via Twilio.
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SchoolPulseSecret
+      Events:
+        WeeklySchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: school-pulse-weekly-schedule
+            Description: 7 PM Sunday in ReportTimezone.
+            ScheduleExpression: !Ref WeeklyCron
+            ScheduleExpressionTimezone: !Ref ReportTimezone
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
+  # Nightly grade snapshot. Reads gradebook + assignment statuses from
+  # Moodle and writes one row per course + one row per assignment to
+  # DynamoDB. Powers trend analysis and the tutoring "did the grade
+  # improve?" check.
+  SnapshotHistoryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: school-pulse-snapshot-history
+      Handler: snapshot_history.handler
+      Description: Nightly Moodle gradebook snapshot to DynamoDB.
+      Timeout: 120
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SchoolPulseSecret
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HistoryTable
+      Events:
+        SnapshotSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: school-pulse-snapshot-schedule
+            Description: 11 PM every day in ReportTimezone.
+            ScheduleExpression: !Ref SnapshotCron
+            ScheduleExpressionTimezone: !Ref ReportTimezone
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
+  # Daily tutoring-recommendation engine. Scans recent low-grade items,
+  # picks one weak topic that's not on cooldown / not yet improved,
+  # searches Khan Academy + an allow-listed set of YouTube channels,
+  # and WhatsApps the parent a small set of curated links.
+  TutoringRecsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: school-pulse-tutoring-recs
+      Handler: tutoring_recs.handler
+      Description: Picks one weak topic per day and texts curated Khan/YT links.
+      Timeout: 120
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SchoolPulseSecret
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TutoringStateTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TranslationsTable
+        - Statement:
+            Effect: Allow
+            Action: bedrock:InvokeModel
+            # Foundation models live in any region we're deployed to.
+            # Restricting to the Anthropic prefix limits blast radius.
+            Resource:
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/anthropic.*"
+      Events:
+        TutoringSchedule:
+          Type: ScheduleV2
+          Properties:
+            Name: school-pulse-tutoring-schedule
+            Description: 4 PM every day in ReportTimezone (pre-homework window).
+            ScheduleExpression: !Ref TutoringCron
+            ScheduleExpressionTimezone: !Ref ReportTimezone
+            FlexibleTimeWindow:
+              Mode: "OFF"
+
+  # Inbound webhook for keyword commands.
+  # Twilio POSTs here whenever you text the sandbox number.
+  WebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: school-pulse-webhook
+      Handler: webhook.handler
+      Description: Twilio inbound webhook — responds to keyword commands like "grades", "today", "due", "tutoring".
+      # 60 s upper bound. With parallelised gradebook fetches the
+      # catchup + tutoring keywords should normally finish in 3-7 s,
+      # well under Twilio's 15 s webhook timeout (which would otherwise
+      # trigger a retry and a duplicate Lambda invocation racing the
+      # original). The 60 s ceiling is purely a safety net for slow
+      # Moodle days.
+      Timeout: 60
+      Policies:
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref SchoolPulseSecret
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HistoryTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TutoringStateTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TranslationsTable
+        - Statement:
+            Effect: Allow
+            Action: bedrock:InvokeModel
+            Resource:
+              - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/anthropic.*"
+      Events:
+        TwilioInbound:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Path: /twilio/inbound
+            Method: POST
+
+  # Public HTTPS endpoint Twilio can reach. HttpApi (v2) is much cheaper
+  # than the older REST API ($1/M requests vs $3.50/M), well within
+  # free tier for personal use.
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+
+  # CloudWatch log retention — defaults to "never expire", which slowly
+  # costs money. Cap at 30 days.
+  DailyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${DailyReportFunction}
+      RetentionInDays: 30
+  WeeklyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WeeklyReportFunction}
+      RetentionInDays: 30
+  WebhookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${WebhookFunction}
+      RetentionInDays: 30
+  SnapshotHistoryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SnapshotHistoryFunction}
+      RetentionInDays: 30
+  TutoringRecsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${TutoringRecsFunction}
+      RetentionInDays: 30
+
+Outputs:
+  SecretId:
+    Description: Run `aws secretsmanager put-secret-value` against this to fill in credentials.
+    Value: !Ref SchoolPulseSecret
+  DailyFunctionName:
+    Value: !Ref DailyReportFunction
+  WeeklyFunctionName:
+    Value: !Ref WeeklyReportFunction
+  WebhookUrl:
+    Description: Paste this into Twilio Console → Sandbox Settings → "When a message comes in" (HTTP POST).
+    Value: !Sub "https://${WebhookApi}.execute-api.${AWS::Region}.amazonaws.com/twilio/inbound"

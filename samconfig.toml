@@ -1,0 +1,30 @@
+# SAM CLI default settings.
+# Edit `region` if you want a different AWS region (us-east-1 has the cheapest
+# pricing and the widest service support).
+
+version = 0.1
+
+[default]
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "school-pulse"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+resolve_s3 = true
+s3_prefix = "school-pulse"
+# Defaults for student name + timezone come from template.yaml
+# (StudentFirstName="your student", ReportTimezone="America/Los_Angeles").
+# Override per-deploy at the CLI:
+#   sam deploy --parameter-overrides 'StudentFirstName="Alex" ReportTimezone="America/Denver"'
+# Or copy samconfig.local.toml.example → samconfig.local.toml, fill in your
+# values, and deploy with: sam deploy --config-file samconfig.local.toml
+
+[default.build]
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.local_invoke]
+[default.local_invoke.parameters]
+env_vars = "local-env.json"

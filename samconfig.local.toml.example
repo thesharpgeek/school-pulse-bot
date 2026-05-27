@@ -1,0 +1,31 @@
+# EXAMPLE personal deploy config. Copy this file to `samconfig.local.toml`
+# (which is gitignored) and edit the parameter_overrides line below to
+# match your student. Then deploy with:
+#
+#     sam deploy --config-file samconfig.local.toml
+#
+# Or skip the file entirely and pass overrides at the CLI:
+#
+#     sam deploy --parameter-overrides 'StudentFirstName="Alex" ReportTimezone="America/Denver"'
+
+version = 0.1
+
+[default]
+[default.deploy]
+[default.deploy.parameters]
+stack_name = "school-pulse"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+resolve_s3 = true
+s3_prefix = "school-pulse"
+parameter_overrides = "StudentFirstName=\"YOUR_STUDENT_NAME\" ReportTimezone=\"America/Los_Angeles\""
+
+[default.build]
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.local_invoke]
+[default.local_invoke.parameters]
+env_vars = "local-env.json"
