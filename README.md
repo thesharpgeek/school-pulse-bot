@@ -329,6 +329,69 @@ Logs land in CloudWatch under `/aws/lambda/school-pulse-daily`, `/aws/lambda/sch
 | Add a new keyword                   | Edit `src/webhook.py` — extend `HELP_TEXT` and the `*_KEYWORDS` sets, add a branch in `_dispatch`, then `sam deploy` |
 | WhatsApp body chunk size            | `MAX_BODY` in `src/whatsapp_client.py` (Twilio sandbox enforces 1600 chars; we chunk at 1500 to leave room for `(part N/M)` labels) |
 
+## Privacy model (this is a public repo)
+
+All your real values — Twilio auth token, Moodle credentials, your student's name, school URL, parent phone — live in **two places that are never in git**:
+
+1. `secrets.local.json` (gitignored) — local, for testing and seeding the AWS secret.
+2. AWS Secrets Manager (`school-pulse/credentials`) — what Lambda actually reads at runtime.
+
+The repo contains **only placeholders** (`REPLACE_ME`, `YOUR-SCHOOL.example.com`, `YOUR_STUDENT_NAME`). Nothing in `template.yaml`, `src/`, `samconfig.toml`, or this README identifies the student or the school.
+
+### Redeploy without leaking anything
+
+For routine redeploys after editing source code:
+
+```bash
+sam build && sam deploy --config-file samconfig.local.toml
+```
+
+If you change credentials (rotated Twilio token, new YouTube key, etc.), update **only** the secret — never paste them into `template.yaml`:
+
+```bash
+aws secretsmanager put-secret-value \
+  --secret-id school-pulse/credentials \
+  --secret-string file://secrets.local.json
+```
+
+### Pre-commit safety net
+
+A pre-commit hook lives at `scripts/git-hooks/pre-commit`. It reads your `secrets.local.json` and blocks any `git commit` whose staged content contains those values verbatim. To enable it (one time, per clone):
+
+```bash
+git config core.hooksPath scripts/git-hooks
+```
+
+Test that it works:
+
+```bash
+echo "leak: $(jq -r .twilio_auth_token secrets.local.json)" > leak.md
+git add leak.md
+git commit -m "should fail"   # → blocked by pre-commit
+git reset HEAD leak.md && rm leak.md
+```
+
+### What GitHub catches automatically
+
+Public repos get **secret scanning + push protection** enabled by default. If you ever push a string that matches AWS, Twilio, Google API key, or ~200 other patterns, GitHub refuses the push with a clear error. So the pre-commit hook is belt; GitHub's scanner is suspenders.
+
+### Future hygiene gotchas
+
+- **Don't paste CloudWatch logs into GitHub issues** without redacting — log lines contain phone numbers, message bodies, and sometimes the student's name.
+- **Don't write commit messages or PR titles that name the student or school.**
+- Debug branches with real test data should stay local (`git push` rejected if the hook flags them).
+- If you need to share a screenshot of the bot working, crop or blur the WhatsApp header.
+
+### Escape hatch
+
+If you ever want to put real values in temporarily for debugging, flip the repo to private with one command:
+
+```bash
+gh repo edit thesharpgeek/school-pulse-bot --visibility private --accept-visibility-change-consequences
+```
+
+Flip it back to public with `--visibility public` when you're done.
+
 ## File map
 
 ```
@@ -355,7 +418,11 @@ school-pulse/
 └── scripts/
     ├── test_locally.py        ← run the report generation locally (no send) —
     │                            also previews keyword replies, e.g. `... grades`
-    └── send_test_whatsapp.py  ← send a test message via Twilio to verify wiring
+    ├── send_test_whatsapp.py  ← send a test message via Twilio to verify wiring
+    ├── dry_run_tutoring.py    ← preview tutoring recs without sending
+    └── git-hooks/
+        └── pre-commit         ← blocks commits containing values from secrets.local.json
+                                  (enable with `git config core.hooksPath scripts/git-hooks`)
 ```
 
 ## Troubleshooting
